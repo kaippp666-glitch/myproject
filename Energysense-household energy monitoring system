@@ -1,0 +1,713 @@
+import datetime
+import random
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+import mysql.connector
+from mysql.connector import Error
+
+DB_CONFIG = {
+    "host": "localhost",
+    "user": "root",
+    "password": "root",
+    "database": "energy_monitor_db",
+}
+
+
+class MySQLManager:
+    def __init__(self, config):
+        self.config = config
+        self.conn = None
+        self.init_database()
+
+    def connect(self):
+        if self.conn and self.conn.is_connected():
+            return self.conn
+
+        base_cfg = {k: v for k, v in self.config.items() if k != "database"}
+        tmp_conn = mysql.connector.connect(**base_cfg)
+        tmp_cur = tmp_conn.cursor()
+        tmp_cur.execute(f"CREATE DATABASE IF NOT EXISTS `{self.config['database']}`")
+        tmp_conn.commit()
+        tmp_cur.close()
+        tmp_conn.close()
+
+        self.conn = mysql.connector.connect(**self.config)
+        return self.conn
+
+    def init_database(self):
+        conn = self.connect()
+        cur = conn.cursor()
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS consumption_records (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                entry_date DATE NOT NULL,
+                source VARCHAR(100) NOT NULL,
+                watts FLOAT NOT NULL,
+                hours FLOAT NOT NULL,
+                kwh FLOAT NOT NULL,
+                mode VARCHAR(20) NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                id INT PRIMARY KEY,
+                tariff_rate FLOAT NOT NULL,
+                daily_limit FLOAT NOT NULL,
+                weekly_limit FLOAT NOT NULL,
+                monthly_limit FLOAT NOT NULL
+            )
+        """)
+
+        cur.execute("""
+            INSERT IGNORE INTO settings (id, tariff_rate, daily_limit, weekly_limit, monthly_limit)
+            VALUES (1, 0.15, 12.0, 80.0, 320.0)
+        """)
+
+        conn.commit()
+        cur.close()
+
+    def get_settings(self):
+        conn = self.connect()
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT tariff_rate, daily_limit, weekly_limit, monthly_limit FROM settings WHERE id = 1"
+        )
+        row = cur.fetchone()
+        cur.close()
+        if row:
+            return tuple(float(x) for x in row)
+        return (0.15, 12.0, 80.0, 320.0)
+
+    def update_settings(self, tariff_rate, daily_limit, weekly_limit, monthly_limit):
+        conn = self.connect()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE settings
+            SET tariff_rate = %s, daily_limit = %s, weekly_limit = %s, monthly_limit = %s
+            WHERE id = 1
+            """,
+            (tariff_rate, daily_limit, weekly_limit, monthly_limit),
+        )
+        conn.commit()
+        cur.close()
+
+    def insert_record(self, date_str, source, watts, hours, kwh, mode):
+        conn = self.connect()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO consumption_records (entry_date, source, watts, hours, kwh, mode)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            (date_str, source, watts, hours, kwh, mode),
+        )
+        conn.commit()
+        cur.close()
+
+    def insert_records_bulk(self, rows):
+        if not rows:
+            return
+        conn = self.connect()
+        cur = conn.cursor()
+        cur.executemany(
+            """
+            INSERT INTO consumption_records (entry_date, source, watts, hours, kwh, mode)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            rows,
+        )
+        conn.commit()
+        cur.close()
+
+    def delete_record(self, record_id):
+        conn = self.connect()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM consumption_records WHERE id = %s", (record_id,))
+        conn.commit()
+        cur.close()
+
+    def delete_all_records(self):
+        conn = self.connect()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM consumption_records")
+        conn.commit()
+        cur.close()
+
+    def fetch_all_records(self):
+        conn = self.connect()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT id, entry_date, source, watts, hours, kwh, mode
+            FROM consumption_records
+            ORDER BY entry_date ASC, id ASC
+            """
+        )
+        rows = cur.fetchall()
+        cur.close()
+        result = []
+        for (rec_id, d, s, w, h, k, m) in rows:
+            d_str = d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d)[:10]
+            result.append((int(rec_id), d_str, s, float(w), float(h), float(k), m))
+        return result
+
+
+class EnergySystemApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Household Energy Monitoring System (MySQL)")
+        self.root.geometry("940x640")
+        self.root.configure(bg="#f4f6f9")
+
+        try:
+            self.db = MySQLManager(DB_CONFIG)
+            self.tariff_rate, self.daily_limit, self.weekly_limit, self.monthly_limit = self.db.get_settings()
+        except Error as err:
+            messagebox.showerror(
+                "MySQL Connection Error",
+                f"Could not connect to MySQL.\nCheck DB_CONFIG and start the MySQL server.\n\nDetails: {err}",
+            )
+            root.destroy()
+            return
+
+        self.container = tk.Frame(self.root, bg="#f4f6f9")
+        self.container.pack(fill="both", expand=True)
+
+        self.show_dashboard()
+
+    def get_records(self):
+        return self.db.fetch_all_records()
+
+    def clear_container(self):
+        for widget in self.container.winfo_children():
+            widget.destroy()
+
+    # ---------------------------------------------------------
+    # DASHBOARD PAGE
+    # ---------------------------------------------------------
+    def show_dashboard(self):
+        self.clear_container()
+        self.root.geometry("940x640")
+
+        records = self.get_records()
+
+        top = tk.Frame(self.container, bg="#1e293b", pady=12, padx=20)
+        top.pack(fill="x")
+        tk.Label(
+            top,
+            text="⚡ Dashboard — Household Energy Monitor (MySQL Connected)",
+            font=("Arial", 14, "bold"),
+            fg="white",
+            bg="#1e293b",
+        ).pack(side="left")
+
+        total_kwh = round(sum(r[5] for r in records), 2)
+        est_bill = round(total_kwh * self.tariff_rate, 2)
+        alerts = self.get_alerts(records)
+
+        strip = tk.Frame(self.container, bg="#ffffff", pady=10, padx=20)
+        strip.pack(fill="x", padx=20, pady=12)
+        tk.Label(strip, text=f"Total Usage: {total_kwh:.2f} kWh", font=("Arial", 11, "bold"), bg="#ffffff").pack(side="left", padx=(0, 25))
+        tk.Label(strip, text=f"Est. Bill: ${est_bill:.2f}", font=("Arial", 11, "bold"), fg="#2563eb", bg="#ffffff").pack(side="left", padx=(0, 25))
+        tk.Label(strip, text=f"Records: {len(records)}", font=("Arial", 11, "bold"), fg="#475569", bg="#ffffff").pack(side="left", padx=(0, 25))
+        tk.Label(
+            strip,
+            text=f"Alerts: {len(alerts)} Exceeded",
+            font=("Arial", 11, "bold"),
+            fg="#dc2626" if alerts else "#16a34a",
+            bg="#ffffff",
+        ).pack(side="left")
+
+        grid = tk.Frame(self.container, bg="#f4f6f9")
+        grid.pack(fill="both", expand=True, padx=20, pady=(0, 20))
+
+        options = [
+            ("1. Manual Consumption & kWh", "Enter appliance watts and hours to calculate and save usage.", "#16a34a", self.show_manual_page),
+            ("2. Simulated Consumption", "Generate simulated household data and save it to the database.", "#4f46e5", self.show_simulation_page),
+            ("3. Bill Estimation", "Estimate the electricity bill based on the tariff rate ($/kWh).", "#0284c7", self.show_bill_page),
+            ("4. Daily / Weekly / Monthly Report", "View tables, summary reports, and bar graphs.", "#7c3aed", self.show_reports_page),
+            ("5. Consumption Limits & Alerts", "Set daily, weekly, and monthly limits and view alerts.", "#d97706", self.show_limits_page),
+            ("6. Delete Records", "Select and delete individual or all saved records from MySQL.", "#dc2626", self.show_delete_page),
+        ]
+
+        for idx, (title, desc, color, cmd) in enumerate(options):
+            row, col = divmod(idx, 2)
+            box = tk.Frame(grid, bg="#ffffff", bd=1, relief="solid", padx=15, pady=10)
+            box.grid(row=row, column=col, sticky="nsew", padx=8, pady=8)
+            grid.rowconfigure(row, weight=1)
+            grid.columnconfigure(col, weight=1)
+
+            tk.Label(box, text=title, font=("Arial", 11, "bold"), fg=color, bg="#ffffff").pack(anchor="w")
+            tk.Label(box, text=desc, font=("Arial", 9), fg="#475569", bg="#ffffff", wraplength=380, justify="left").pack(anchor="w", pady=(4, 8))
+            tk.Button(
+                box, text="Open Option →", bg=color, fg="white", font=("Arial", 9, "bold"), command=cmd
+            ).pack(anchor="w")
+
+    def make_page_header(self, title):
+        bar = tk.Frame(self.container, bg="#1e293b", pady=10, padx=15)
+        bar.pack(fill="x")
+        tk.Button(
+            bar,
+            text="← Back to Dashboard",
+            bg="#475569",
+            fg="white",
+            font=("Arial", 9, "bold"),
+            command=self.show_dashboard,
+        ).pack(side="left")
+        tk.Label(bar, text=title, font=("Arial", 14, "bold"), fg="white", bg="#1e293b").pack(side="left", padx=15)
+
+    # ---------------------------------------------------------
+    # OPTION 1: MANUAL CONSUMPTION & kWh CALCULATION PAGE
+    # ---------------------------------------------------------
+    def show_manual_page(self):
+        self.clear_container()
+        self.make_page_header("1. Manual Electricity Consumption & kWh Calculation")
+
+        body = tk.Frame(self.container, bg="#f4f6f9", padx=20, pady=15)
+        body.pack(fill="both", expand=True)
+
+        inp = tk.LabelFrame(body, text=" Enter Details ", font=("Arial", 10, "bold"), bg="#ffffff", padx=15, pady=12)
+        inp.pack(fill="x")
+
+        tk.Label(inp, text="Appliance / Source:", bg="#ffffff").grid(row=0, column=0, sticky="w", pady=4)
+        ent_src = tk.Entry(inp, width=22)
+        ent_src.insert(0, "Air Conditioner")
+        ent_src.grid(row=0, column=1, padx=8, pady=4)
+
+        tk.Label(inp, text="Power (Watts):", bg="#ffffff").grid(row=0, column=2, sticky="w", pady=4)
+        ent_w = tk.Entry(inp, width=15)
+        ent_w.insert(0, "1500")
+        ent_w.grid(row=0, column=3, padx=8, pady=4)
+
+        tk.Label(inp, text="Hours:", bg="#ffffff").grid(row=1, column=0, sticky="w", pady=4)
+        ent_h = tk.Entry(inp, width=15)
+        ent_h.insert(0, "3")
+        ent_h.grid(row=1, column=1, sticky="w", padx=8, pady=4)
+
+        out = tk.LabelFrame(body, text=" Calculation Output & Saved Manual Entries (MySQL) ", font=("Arial", 10, "bold"), bg="#ffffff", padx=15, pady=12)
+        out.pack(fill="both", expand=True, pady=(12, 0))
+
+        lbl_out = tk.Label(out, text="Submit entries here.", font=("Arial", 11, "bold"), fg="#16a34a", bg="#ffffff")
+        lbl_out.pack(anchor="w", pady=(0, 8))
+
+        tree = ttk.Treeview(out, columns=("date", "source", "watts", "hours", "kwh"), show="headings", height=10)
+        for col, head in [("date", "Date"), ("source", "Appliance"), ("watts", "Watts"), ("hours", "Hours"), ("kwh", "Calculated kWh")]:
+            tree.heading(col, text=head)
+            tree.column(col, anchor="center", width=120)
+        tree.pack(fill="both", expand=True)
+
+        def refresh_manual_table():
+            for r in tree.get_children():
+                tree.delete(r)
+            for _, d, s, w, h, kwh, mode in reversed(self.get_records()):
+                if mode == "Manual":
+                    tree.insert("", "end", values=(d, s, w, h, f"{kwh:.3f}"))
+
+        def submit_manual():
+            try:
+                src = ent_src.get().strip() or "Appliance"
+                w = float(ent_w.get())
+                h = float(ent_h.get())
+                if w < 0 or h < 0:
+                    raise ValueError
+                kwh = round((w * h) / 1000.0, 3)
+                d = datetime.date.today().isoformat()
+                self.db.insert_record(d, src, w, h, kwh, "Manual")
+                lbl_out.config(text=f"Output: '{src}' ({w}W × {h}h) = {kwh:.3f} kWh (Saved in MySQL | Est. Cost: ${kwh * self.tariff_rate:.2f})")
+                refresh_manual_table()
+            except ValueError:
+                messagebox.showerror("Invalid Input", "Watts and Hours must be positive numbers.")
+            except Error as err:
+                messagebox.showerror("MySQL Error", str(err))
+
+        tk.Button(inp, text="Calculate & Save to MySQL", bg="#16a34a", fg="white", font=("Arial", 10, "bold"), command=submit_manual).grid(
+            row=1, column=3, padx=8, pady=4, sticky="e"
+        )
+        refresh_manual_table()
+
+    # ---------------------------------------------------------
+    # OPTION 2: SIMULATED CONSUMPTION PAGE
+    # ---------------------------------------------------------
+    def show_simulation_page(self):
+        self.clear_container()
+        self.make_page_header("2. Simulated Electricity Consumption")
+
+        body = tk.Frame(self.container, bg="#f4f6f9", padx=20, pady=15)
+        body.pack(fill="both", expand=True)
+
+        ctrl = tk.Frame(body, bg="#ffffff", padx=15, pady=12)
+        ctrl.pack(fill="x")
+
+        tk.Label(ctrl, text="Days to Simulate:", font=("Arial", 10, "bold"), bg="#ffffff").pack(side="left")
+        ent_days = tk.Entry(ctrl, width=8)
+        ent_days.insert(0, "7")
+        ent_days.pack(side="left", padx=8)
+
+        txt_out = tk.Text(body, height=18, font=("Consolas", 10), bg="#ffffff", padx=12, pady=12)
+        txt_out.pack(fill="both", expand=True, pady=(12, 0))
+
+        def run_sim():
+            try:
+                days = int(ent_days.get())
+                if days <= 0 or days > 90:
+                    raise ValueError
+                added = self.build_simulated_rows(days)
+                self.db.insert_records_bulk(added)
+                total_sim_kwh = round(sum(x[4] for x in added), 2)
+                lines = [f"Saved {len(added)} simulated entries across {days} day(s) into MySQL | Total: {total_sim_kwh:.2f} kWh\n", "-" * 65]
+                for d, s, w, h, kwh, _ in added[-20:]:
+                    lines.append(f"{d} | {s:<15} | {w:>6.1f} W | {h:>4.2f} h | {kwh:>6.3f} kWh")
+                txt_out.delete("1.0", "end")
+                txt_out.insert("1.0", "\n".join(lines))
+            except ValueError:
+                messagebox.showerror("Error", "Enter a number of days between 1 and 90.")
+            except Error as err:
+                messagebox.showerror("MySQL Error", str(err))
+
+        tk.Button(ctrl, text="Generate & Save to MySQL", bg="#4f46e5", fg="white", font=("Arial", 10, "bold"), command=run_sim).pack(side="left", padx=8)
+
+        existing_sim = [r for r in self.get_records() if r[6] == "Simulated"]
+        if existing_sim:
+            lines = [f"Showing last {min(20, len(existing_sim))} saved simulated records from MySQL:\n", "-" * 65]
+            for _, d, s, w, h, kwh, _ in existing_sim[-20:]:
+                lines.append(f"{d} | {s:<15} | {w:>6.1f} W | {h:>4.2f} h | {kwh:>6.3f} kWh")
+            txt_out.insert("1.0", "\n".join(lines))
+
+    # ---------------------------------------------------------
+    # OPTION 3: BILL ESTIMATION PAGE
+    # ---------------------------------------------------------
+    def show_bill_page(self):
+        self.clear_container()
+        self.make_page_header("3. Electricity Bill Estimator")
+
+        body = tk.Frame(self.container, bg="#f4f6f9", padx=20, pady=15)
+        body.pack(fill="both", expand=True)
+
+        box = tk.Frame(body, bg="#ffffff", padx=20, pady=20, bd=1, relief="solid")
+        box.pack(fill="x")
+
+        total_kwh = round(sum(r[5] for r in self.get_records()), 2)
+        tk.Label(box, text=f"Current Recorded Usage (MySQL): {total_kwh:.2f} kWh", font=("Arial", 11, "bold"), bg="#ffffff").grid(row=0, column=0, sticky="w", pady=4)
+
+        tk.Label(box, text="Electricity Rate ($ / kWh):", font=("Arial", 10, "bold"), bg="#ffffff").grid(row=1, column=0, sticky="w", pady=6)
+        ent_rate = tk.Entry(box, width=12)
+        ent_rate.insert(0, str(self.tariff_rate))
+        ent_rate.grid(row=1, column=1, padx=8, pady=6)
+
+        tk.Label(box, text="Custom kWh (optional):", font=("Arial", 10, "bold"), bg="#ffffff").grid(row=2, column=0, sticky="w", pady=6)
+        ent_kwh = tk.Entry(box, width=12)
+        ent_kwh.insert(0, str(total_kwh))
+        ent_kwh.grid(row=2, column=1, padx=8, pady=6)
+
+        lbl_res = tk.Label(body, text="", font=("Arial", 12, "bold"), fg="#0284c7", bg="#ffffff", padx=20, pady=15, anchor="w", justify="left")
+        lbl_res.pack(fill="x", pady=(12, 0))
+
+        def calc_bill():
+            try:
+                r = float(ent_rate.get())
+                k = float(ent_kwh.get())
+                if r < 0 or k < 0:
+                    raise ValueError
+                self.tariff_rate = r
+                self.db.update_settings(self.tariff_rate, self.daily_limit, self.weekly_limit, self.monthly_limit)
+                bill = round(k * r, 2)
+                lbl_res.config(text=f"Bill Output:\n• Units: {k:.2f} kWh\n• Rate: ${r:.2f} / kWh\n• Estimated Bill: ${bill:.2f}")
+            except ValueError:
+                messagebox.showerror("Error", "Rate and kWh must be positive numbers.")
+            except Error as err:
+                messagebox.showerror("MySQL Error", str(err))
+
+        tk.Button(box, text="Estimate & Save Rate", bg="#0284c7", fg="white", font=("Arial", 10, "bold"), command=calc_bill).grid(row=2, column=2, padx=10)
+        calc_bill()
+
+    # ---------------------------------------------------------
+    # OPTION 4: DAILY / WEEKLY / MONTHLY REPORTS PAGE
+    # ---------------------------------------------------------
+    def show_reports_page(self):
+        self.clear_container()
+        self.make_page_header("4. Energy Reports (Daily, Weekly & Monthly)")
+
+        body = tk.Frame(self.container, bg="#f4f6f9", padx=20, pady=12)
+        body.pack(fill="both", expand=True)
+
+        records = self.get_records()
+        daily, weekly, monthly = self.group_data(records)
+        period_var = tk.StringVar(value="Daily")
+
+        top_ctrl = tk.Frame(body, bg="#ffffff", padx=12, pady=8)
+        top_ctrl.pack(fill="x")
+        tk.Label(top_ctrl, text="Select Period:", font=("Arial", 10, "bold"), bg="#ffffff").pack(side="left")
+
+        tabs = ttk.Notebook(body)
+        tabs.pack(fill="both", expand=True, pady=(10, 0))
+
+        tab_tbl = tk.Frame(tabs, bg="#ffffff", padx=10, pady=10)
+        tab_txt = tk.Frame(tabs, bg="#ffffff", padx=10, pady=10)
+        tab_grp = tk.Frame(tabs, bg="#ffffff", padx=10, pady=10)
+        tabs.add(tab_tbl, text="Table")
+        tabs.add(tab_txt, text="Report")
+        tabs.add(tab_grp, text="Graph")
+
+        tree = ttk.Treeview(tab_tbl, columns=("period", "kwh", "bill", "status"), show="headings", height=12)
+        for c, h in [("period", "Period"), ("kwh", "Usage (kWh)"), ("bill", "Est. Bill"), ("status", "Limit Status")]:
+            tree.heading(c, text=h)
+            tree.column(c, anchor="center", width=140)
+        tree.pack(fill="both", expand=True)
+
+        txt_rep = tk.Text(tab_txt, font=("Consolas", 10), bg="#f8fafc")
+        txt_rep.pack(fill="both", expand=True)
+
+        canvas = tk.Canvas(tab_grp, bg="#f8fafc")
+        canvas.pack(fill="both", expand=True)
+
+        def render_period():
+            for r in tree.get_children():
+                tree.delete(r)
+            mode = period_var.get()
+            if mode == "Daily":
+                data, lim = daily, self.daily_limit
+            elif mode == "Weekly":
+                data, lim = weekly, self.weekly_limit
+            else:
+                data, lim = monthly, self.monthly_limit
+
+            for k, v in data.items():
+                st = "EXCEEDED" if v > lim else "OK"
+                tree.insert("", "end", values=(k, f"{v:.2f}", f"${v * self.tariff_rate:.2f}", st))
+
+            total_k = round(sum(r[5] for r in records), 2)
+            rep_lines = [
+                f"=== {mode.upper()} ENERGY REPORT (MySQL Data) ===",
+                f"Total Recorded Usage : {total_k:.2f} kWh",
+                f"Estimated Total Bill : ${total_k * self.tariff_rate:.2f} (@ ${self.tariff_rate:.2f}/kWh)",
+                f"Active {mode} Periods : {len(data)}",
+                f"{mode} Limit        : {lim:.2f} kWh",
+            ]
+            txt_rep.delete("1.0", "end")
+            txt_rep.insert("1.0", "\n".join(rep_lines))
+
+            canvas.delete("all")
+            items = list(data.items())[-10:]
+            if not items:
+                return
+            canvas.update_idletasks()
+            w = max(canvas.winfo_width(), 500)
+            h = max(canvas.winfo_height(), 260)
+            max_v = max(max(val for _, val in items), lim, 1.0)
+            pad_x, pad_y = 45, 35
+            plot_w, plot_h = w - 2 * pad_x, h - 2 * pad_y
+            step = plot_w / len(items)
+            for i, (lbl, val) in enumerate(items):
+                x0 = pad_x + i * step + 8
+                x1 = pad_x + (i + 1) * step - 8
+                bh = (val / max_v) * plot_h
+                y0, y1 = h - pad_y - bh, h - pad_y
+                col = "#ef4444" if val > lim else "#3b82f6"
+                canvas.create_rectangle(x0, y0, x1, y1, fill=col, outline="")
+                canvas.create_text((x0 + x1) / 2, y1 + 12, text=lbl[-5:], font=("Arial", 8))
+                canvas.create_text((x0 + x1) / 2, y0 - 8, text=f"{val:.1f}", font=("Arial", 8, "bold"))
+            lim_y = h - pad_y - (lim / max_v) * plot_h
+            canvas.create_line(pad_x, lim_y, w - pad_x, lim_y, fill="#dc2626", dash=(4, 2), width=2)
+
+        for m in ("Daily", "Weekly", "Monthly"):
+            ttk.Radiobutton(top_ctrl, text=m, variable=period_var, value=m, command=render_period).pack(side="left", padx=8)
+        render_period()
+
+    # ---------------------------------------------------------
+    # OPTION 5: CONSUMPTION LIMITS & ALERTS PAGE
+    # ---------------------------------------------------------
+    def show_limits_page(self):
+        self.clear_container()
+        self.make_page_header("5. Set Consumption Limits & Alerts")
+
+        body = tk.Frame(self.container, bg="#f4f6f9", padx=20, pady=15)
+        body.pack(fill="both", expand=True)
+
+        box = tk.Frame(body, bg="#ffffff", padx=20, pady=15, bd=1, relief="solid")
+        box.pack(fill="x")
+
+        tk.Label(box, text="Daily Limit (kWh):", bg="#ffffff").grid(row=0, column=0, sticky="w", pady=4)
+        ent_d = tk.Entry(box, width=12)
+        ent_d.insert(0, str(self.daily_limit))
+        ent_d.grid(row=0, column=1, padx=8, pady=4)
+
+        tk.Label(box, text="Weekly Limit (kWh):", bg="#ffffff").grid(row=1, column=0, sticky="w", pady=4)
+        ent_w = tk.Entry(box, width=12)
+        ent_w.insert(0, str(self.weekly_limit))
+        ent_w.grid(row=1, column=1, padx=8, pady=4)
+
+        tk.Label(box, text="Monthly Limit (kWh):", bg="#ffffff").grid(row=2, column=0, sticky="w", pady=4)
+        ent_m = tk.Entry(box, width=12)
+        ent_m.insert(0, str(self.monthly_limit))
+        ent_m.grid(row=2, column=1, padx=8, pady=4)
+
+        txt_alerts = tk.Text(body, height=12, font=("Consolas", 10), bg="#ffffff", padx=15, pady=12)
+        txt_alerts.pack(fill="both", expand=True, pady=(12, 0))
+
+        def save_and_check():
+            try:
+                d = float(ent_d.get())
+                w = float(ent_w.get())
+                m = float(ent_m.get())
+                if min(d, w, m) <= 0:
+                    raise ValueError
+                self.daily_limit, self.weekly_limit, self.monthly_limit = d, w, m
+                self.db.update_settings(self.tariff_rate, self.daily_limit, self.weekly_limit, self.monthly_limit)
+                alerts = self.get_alerts(self.get_records())
+                txt_alerts.delete("1.0", "end")
+                if alerts:
+                    txt_alerts.insert("1.0", "ALERT — The following limits have been exceeded:\n\n" + "\n".join(alerts))
+                    messagebox.showwarning("Limit Alert", f"{len(alerts)} consumption limit(s) exceeded!")
+                else:
+                    txt_alerts.insert("1.0", "All OK: No period has exceeded the set limits.")
+            except ValueError:
+                messagebox.showerror("Error", "Limits must be positive numbers.")
+            except Error as err:
+                messagebox.showerror("MySQL Error", str(err))
+
+        tk.Button(box, text="Save to MySQL & Check Alerts", bg="#d97706", fg="white", font=("Arial", 10, "bold"), command=save_and_check).grid(
+            row=2, column=2, padx=12
+        )
+        save_and_check()
+
+    # ---------------------------------------------------------
+    # OPTION 6: DELETE RECORDS PAGE
+    # ---------------------------------------------------------
+    def show_delete_page(self):
+        self.clear_container()
+        self.make_page_header("6. Delete Saved Records (MySQL)")
+
+        body = tk.Frame(self.container, bg="#f4f6f9", padx=20, pady=15)
+        body.pack(fill="both", expand=True)
+
+        top_bar = tk.Frame(body, bg="#ffffff", padx=15, pady=10, bd=1, relief="solid")
+        top_bar.pack(fill="x")
+
+        lbl_status = tk.Label(top_bar, text="", font=("Arial", 10, "bold"), fg="#1e293b", bg="#ffffff")
+        lbl_status.pack(side="left")
+
+        tbl_box = tk.Frame(body, bg="#ffffff", padx=12, pady=12, bd=1, relief="solid")
+        tbl_box.pack(fill="both", expand=True, pady=(12, 0))
+
+        cols = ("id", "date", "source", "watts", "hours", "kwh", "mode")
+        headers = [
+            ("id", "ID"),
+            ("date", "Date"),
+            ("source", "Appliance / Source"),
+            ("watts", "Watts"),
+            ("hours", "Hours"),
+            ("kwh", "kWh"),
+            ("mode", "Mode"),
+        ]
+        tree = ttk.Treeview(tbl_box, columns=cols, show="headings", height=13)
+        for col, head in headers:
+            tree.heading(col, text=head)
+            tree.column(col, anchor="center", width=110)
+        tree.pack(fill="both", expand=True)
+
+        def refresh_all_table():
+            for r in tree.get_children():
+                tree.delete(r)
+            recs = list(reversed(self.get_records()))
+            for rec_id, d, s, w, h, kwh, mode in recs:
+                tree.insert("", "end", iid=str(rec_id), values=(rec_id, d, s, w, h, f"{kwh:.3f}", mode))
+            lbl_status.config(text=f"Total Records in MySQL: {len(recs)}")
+
+        def delete_selected():
+            selected = tree.selection()
+            if not selected:
+                messagebox.showwarning("No Selection", "Please select a record to delete.")
+                return
+            rec_id = int(selected[0])
+            if messagebox.askyesno("Confirm Delete", f"Permanently delete record ID {rec_id}?"):
+                try:
+                    self.db.delete_record(rec_id)
+                    refresh_all_table()
+                    messagebox.showinfo("Deleted", f"Record ID {rec_id} has been deleted.")
+                except Error as err:
+                    messagebox.showerror("MySQL Error", str(err))
+
+        def delete_all():
+            recs = self.get_records()
+            if not recs:
+                messagebox.showinfo("Empty", "There are no records to delete.")
+                return
+            if messagebox.askyesno("Confirm Delete All", f"Are you sure you want to delete all {len(recs)} records?"):
+                try:
+                    self.db.delete_all_records()
+                    refresh_all_table()
+                    messagebox.showinfo("Cleared", "All records have been deleted.")
+                except Error as err:
+                    messagebox.showerror("MySQL Error", str(err))
+
+        tk.Button(
+            top_bar,
+            text="Clear All Records",
+            bg="#7f1d1d",
+            fg="white",
+            font=("Arial", 9, "bold"),
+            command=delete_all,
+        ).pack(side="right", padx=(8, 0))
+
+        tk.Button(
+            top_bar,
+            text="Delete Selected Record",
+            bg="#dc2626",
+            fg="white",
+            font=("Arial", 9, "bold"),
+            command=delete_selected,
+        ).pack(side="right")
+
+        refresh_all_table()
+
+    # ---------------------------------------------------------
+    # SHARED HELPERS
+    # ---------------------------------------------------------
+    def build_simulated_rows(self, days):
+        rows = []
+        today = datetime.date.today()
+        apps = [("Fridge", 150.0, 24.0), ("AC", 1500.0, 5.0), ("Lights & Fan", 250.0, 7.0), ("TV", 150.0, 4.0)]
+        for i in range(days - 1, -1, -1):
+            d = (today - datetime.timedelta(days=i)).isoformat()
+            for name, w, max_h in apps:
+                h = round(random.uniform(0.5, max_h), 2)
+                kwh = round((w * h) / 1000.0, 3)
+                rows.append((d, name, w, h, kwh, "Simulated"))
+        return rows
+
+    def group_data(self, records):
+        daily, weekly, monthly = {}, {}, {}
+        for _, d_str, _, _, _, kwh, _ in records:
+            d = datetime.date.fromisoformat(d_str)
+            daily[d_str] = round(daily.get(d_str, 0.0) + kwh, 2)
+            yr, wk, _ = d.isocalendar()
+            w_key = f"{yr}-W{wk:02d}"
+            weekly[w_key] = round(weekly.get(w_key, 0.0) + kwh, 2)
+            m_key = d.strftime("%Y-%m")
+            monthly[m_key] = round(monthly.get(m_key, 0.0) + kwh, 2)
+        return daily, weekly, monthly
+
+    def get_alerts(self, records):
+        daily, weekly, monthly = self.group_data(records)
+        alerts = []
+        for k, v in daily.items():
+            if v > self.daily_limit:
+                alerts.append(f"[Daily] {k}: {v:.2f} kWh > {self.daily_limit:.2f} kWh")
+        for k, v in weekly.items():
+            if v > self.weekly_limit:
+                alerts.append(f"[Weekly] {k}: {v:.2f} kWh > {self.weekly_limit:.2f} kWh")
+        for k, v in monthly.items():
+            if v > self.monthly_limit:
+                alerts.append(f"[Monthly] {k}: {v:.2f} kWh > {self.monthly_limit:.2f} kWh")
+        return alerts
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = EnergySystemApp(root)
+    root.mainloop()
